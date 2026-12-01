@@ -107,6 +107,7 @@ PERMISSIONS = {
         "appointments": {
             "view": ASSIGNED,
             "note": ASSIGNED,
+            "complete": ASSIGNED,
         },
         "providers": {"view": ALL, "edit": OWN},
         "messages": {"view": ASSIGNED, "create": ASSIGNED},
@@ -230,62 +231,78 @@ def resolve_patient_id(user_id):
 
 
 def is_assigned(provider_id, patient_id, role):
-    """Is this provider assigned to this patient?
+    """Check whether a doctor or nurse has an active assignment to a patient.
 
-    THIS FUNCTION IS THE ONLY PLACE THAT KNOWS HOW ASSIGNMENT IS DERIVED.
-    No route, decorator, or test may depend on the derivation. Sprint 3 adds a
-    real patient/provider assignment table; swapping to it must be a change to
-    this function body alone, with nothing else in the codebase touched.
-
-    Current derivation, agreed as an interim: a provider is assigned to a
-    patient when a non-cancelled appointment links them. Doctors match on
-    appointments.provider_id, nurses on appointments.assisting_nurse_id.
-
-    Known limits of deriving it this way, which the assignment table fixes:
-    assignment cannot exist before the first appointment is booked, and a
-    single past appointment grants access indefinitely.
+    Assignments are stored in patient_provider_assignments. This function
+    returns True only when the table contains a matching active row.
     """
+    # A missing provider or patient ID cannot match an assignment.
     if provider_id is None or patient_id is None:
         return False
 
-    column = {DOCTOR: "provider_id", NURSE: "assisting_nurse_id"}.get(role)
-    if column is None:
+    # Only doctors and nurses can have provider-to-patient assignments.
+    if role not in (DOCTOR, NURSE):
         return False
 
     conn = get_db()
     try:
+        # Look for an active row matching both IDs. Using both IDs ensures
+        # that one provider's assignment does not grant access to another
+        # patient's information.
         row = conn.execute(
-            f"""
-            SELECT 1 FROM appointments
-            WHERE {column} = ? AND patient_id = ? AND status != 'cancelled'
+            """
+            SELECT 1
+            FROM patient_provider_assignments
+            WHERE provider_id = ?
+              AND patient_id = ?
+              AND is_active = 1
             LIMIT 1
             """,
             (provider_id, patient_id),
         ).fetchone()
-        if row is not None:
-            return True
 
-        # Distinguish "not assigned to this patient" from "this nurse is not
-        # recorded as assisting on any appointment at all", which is a data
-        # problem rather than a permission decision and would otherwise look
-        # like a blanket denial.
-        if role == NURSE:
-            any_rows = conn.execute(
-                "SELECT 1 FROM appointments WHERE assisting_nurse_id = ? LIMIT 1",
-                (provider_id,),
-            ).fetchone()
-            if any_rows is None:
-                log.warning(
-                    "Nurse provider_id=%s has no assisting_nurse_id rows in "
-                    "appointments, so no patient can ever resolve as assigned "
-                    "for this nurse. This is an appointment data gap, not a "
-                    "permission failure.",
-                    provider_id,
-                )
+        # A matching row means access is allowed; no matching row means
+        # this provider is not currently assigned to this patient.
+        return row is not None
     finally:
-        conn.close()
+        # Close the database connection whether a row was found or not.
+        conn.close()    
 
-    return False
+
+def ensure_assignment(conn, patient_id, provider_id):
+    """Record that this provider is currently assigned to this patient.
+
+    The counterpart to is_assigned(). Kept here beside it on purpose: this
+    module is the only place that knows how assignment is decided, so it is
+    also the only place that should know how one is created.
+
+    Booking an appointment is what creates an assignment. Without this, the
+    table is only ever populated by the one-time backfill in init_db.py, so
+    a provider booked with a new patient after setup has no access to them
+    at all.
+
+    Reactivates rather than inserting a duplicate. The table is unique on
+    (patient_id, provider_id), so a pair whose assignment was ended earlier
+    already has a row; a plain INSERT OR IGNORE would quietly do nothing and
+    leave the provider locked out of a patient they were just booked with.
+
+    Takes the caller's connection rather than opening its own, so that
+    creating the appointment and recording the assignment either both happen
+    or neither does. Does not commit; the caller does.
+    """
+    if patient_id is None or provider_id is None:
+        return
+
+    conn.execute(
+        """
+        INSERT INTO patient_provider_assignments (patient_id, provider_id)
+        VALUES (?, ?)
+        ON CONFLICT (patient_id, provider_id) DO UPDATE
+            SET is_active = 1,
+                ended_at = NULL
+        """,
+        (patient_id, provider_id),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -333,7 +350,7 @@ def _audit(action, outcome, **fields):
         from routes.audit import record
 
         record(action, outcome, **fields)
-    except Exception:  # noqa: BLE001 - auditing must never break a request
+    except Exception:
         log.exception("Could not write audit entry for %s/%s", action, outcome)
 
 

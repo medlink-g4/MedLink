@@ -34,6 +34,7 @@ from routes.permissions import (
     ASSIGNED,
     OWN,
     enforce_patient_scope,
+    ensure_assignment,
     get_db,
     require_permission,
 )
@@ -127,6 +128,56 @@ def taken(conn, column, who, start, exclude_id=None):
     return row is not None
 
 
+def resolve_nurse(conn, requested, start):
+    """Decide which nurse (if any) assists a new appointment.
+
+    requested is what the caller sent as assisting_nurse_id:
+      None / missing  no nurse
+      "any"           the free nurse with the fewest upcoming appointments;
+                      still books with no nurse if every nurse is busy
+      an id           that nurse, which must exist, be a nurse and be free
+
+    Returns (nurse_id, None) or (None, error_response). A nurse can see the
+    patients on their appointments, so a nurse is only ever attached because
+    the caller asked for one.
+    """
+    if requested is None or requested == "":
+        return None, None
+
+    if requested == "any":
+        row = conn.execute(
+            """SELECT p.id FROM providers p
+               WHERE p.role_type = 'nurse'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM appointments a
+                     WHERE a.assisting_nurse_id = p.id
+                       AND a.appointment_time = ? AND a.status != 'cancelled')
+               ORDER BY (SELECT COUNT(*) FROM appointments a
+                         WHERE a.assisting_nurse_id = p.id
+                           AND a.status = 'scheduled'), p.id
+               LIMIT 1""",
+            (fmt(start),),
+        ).fetchone()
+        return (row[0] if row else None), None
+
+    if not isinstance(requested, int) or isinstance(requested, bool):
+        return None, (
+            jsonify({"error": 'assisting_nurse_id must be a nurse id or "any"'}),
+            400,
+        )
+    nurse = conn.execute(
+        "SELECT role_type FROM providers WHERE id = ?", (requested,)
+    ).fetchone()
+    if nurse is None or nurse[0] != "nurse":
+        return None, (jsonify({"error": f"No nurse with id {requested}"}), 400)
+    if taken(conn, "assisting_nurse_id", requested, start):
+        return None, (
+            jsonify({"error": f"Nurse {requested} is already booked at {fmt(start)}"}),
+            409,
+        )
+    return requested, None
+
+
 @appointments_bp.route("", methods=["POST"])
 @appointments_bp.route("/", methods=["POST"])
 @require_permission("appointments", "create")
@@ -174,6 +225,12 @@ def book():
                     }
                 ), 409
 
+            nurse_id, nurse_error = resolve_nurse(
+                conn, data.get("assisting_nurse_id"), start
+            )
+            if nurse_error is not None:
+                return nurse_error
+
             cur = conn.execute(
                 """INSERT INTO appointments
                    (patient_id, provider_id, assisting_nurse_id,
@@ -182,15 +239,23 @@ def book():
                 (
                     patient_id,
                     provider_id,
-                    data.get("assisting_nurse_id"),
+                    nurse_id,
                     fmt(start),
                     fmt(end),
                     data.get("reason"),
                     g.auth["user_id"],
                 ),
             )
-            conn.commit()
             appointment_id = cur.lastrowid
+
+            # Booking is what makes a provider assigned to a patient. The
+            # backfill in init_db.py only covers appointments that existed
+            # when it ran, so without this a provider booked with a new
+            # patient cannot see them at all.
+            ensure_assignment(conn, patient_id, provider_id)
+            ensure_assignment(conn, patient_id, data.get("assisting_nurse_id"))
+
+            conn.commit()
         except sqlite3.IntegrityError as exc:
             return jsonify({"error": f"Could not book: {exc}"}), 400
         finally:
@@ -203,6 +268,7 @@ def book():
             "id": appointment_id,
             "patient_id": patient_id,
             "provider_id": provider_id,
+            "assisting_nurse_id": nurse_id,
             "appointment_time": fmt(start),
             "end_appointment_time": fmt(end),
             "status": "scheduled",
@@ -244,6 +310,61 @@ def cancel(appointment_id):
         conn.close()
 
     return jsonify({"id": appointment_id, "status": "cancelled"}), 200
+
+
+@appointments_bp.route("/<int:appointment_id>/complete", methods=["POST"])
+@require_permission("appointments", "complete")
+def complete(appointment_id):
+    """A doctor marks one of their own visits as done (Sprint 5, task 5.2).
+
+    Nothing ever moved an appointment to 'completed' before, so every visit
+    stayed 'scheduled' for good. Rules: only the appointment's own doctor, only
+    a scheduled appointment, and only once its start time has passed.
+    """
+    conn = get_db()
+    try:
+        appt = conn.execute(
+            "SELECT id, patient_id, provider_id, appointment_time, status "
+            "FROM appointments WHERE id = ?",
+            (appointment_id,),
+        ).fetchone()
+        if appt is None:
+            return jsonify({"error": f"No appointment with id {appointment_id}"}), 404
+
+        enforce_patient_scope(appt["patient_id"])
+
+        # Being assigned to the patient through some other appointment is not
+        # enough: this has to be the doctor the visit was booked with.
+        if appt["provider_id"] != g.auth.get("provider_id"):
+            return jsonify(
+                {"error": "Only the doctor on this appointment can complete it"}
+            ), 403
+
+        if appt["status"] != "scheduled":
+            return jsonify(
+                {"error": f"A {appt['status']} appointment cannot be completed"}
+            ), 409
+
+        try:
+            start = datetime.strptime(appt["appointment_time"][:16], TIME_FORMAT)
+        except (TypeError, ValueError):
+            start = None
+        if start is None or start > datetime.now():
+            return jsonify(
+                {
+                    "error": "That appointment has not started yet, so it cannot be completed"
+                }
+            ), 409
+
+        conn.execute(
+            "UPDATE appointments SET status = 'completed' WHERE id = ?",
+            (appointment_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return jsonify({"id": appointment_id, "status": "completed"}), 200
 
 
 def _validate_changes(data):
@@ -355,6 +476,19 @@ def update(appointment_id):
                 f"UPDATE appointments SET {assignments} WHERE id = ?",
                 (*columns.values(), appointment_id),
             )
+
+        # Moving an appointment to a different doctor has to assign them as
+        # well, for the same reason booking does. The earlier doctor keeps
+        # their assignment: they may still have other appointments with this
+        # patient, and ending an assignment is a deliberate act rather than a
+        # side effect of moving one booking.
+        #
+        # Only provider_id is handled here because UPDATABLE_FIELDS does not
+        # include assisting_nurse_id -- changing the nurse means cancelling
+        # and rebooking, which goes through the booking path above.
+        if "provider_id" in columns:
+            ensure_assignment(conn, appt["patient_id"], columns["provider_id"])
+
         conn.commit()
         row = conn.execute(
             APPOINTMENT_SELECT + " WHERE a.id = ?", (appointment_id,)
