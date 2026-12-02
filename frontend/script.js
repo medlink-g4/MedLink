@@ -531,7 +531,9 @@ async function handleScheduleAppointment(event) {
 // correctly scoped data for whichever role is in the JWT.
 async function loadProviderDashboard() {
     const welcome = document.getElementById('providerWelcome');
-    welcome.textContent = `Welcome, ${currentRole === 'doctor' ? 'Dr. ' : 'Nurse '}${currentUser.name}`;
+    const title = currentRole === 'doctor' ? 'Dr.' : 'Nurse';
+    const hasTitle = new RegExp(`^${title.replace('.', '')}\\.?\\s`, 'i').test(currentUser.name);
+    welcome.textContent = `Welcome, ${hasTitle ? '' : title + ' '}${currentUser.name}`;
 
     const appointmentsList = document.getElementById('providerAppointmentsList');
     const patientsList = document.getElementById('providerPatientsList');
@@ -1019,9 +1021,17 @@ async function loadMessages() {
         }
 
         data.forEach(message => {
-            const item = document.createElement('p');
-            item.textContent =
-                `${message.sender_id === currentUser.id ? 'You' : activeConversationName}: ${message.message}`;
+            const mine = message.sender_id === currentUser.id;
+            const item = document.createElement('div');
+            item.className = `chat-message ${mine ? 'mine' : 'theirs'}`;
+
+            const who = document.createElement('strong');
+            who.textContent = mine ? 'You' : activeConversationName;
+
+            const text = document.createElement('span');
+            text.textContent = message.message;
+
+            item.append(who, text);
             messagesList.appendChild(item);
         });
 

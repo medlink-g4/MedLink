@@ -99,6 +99,11 @@ def main():
             conn.commit()
             print(f"Created {created} account(s) and sample data in {DB_FILE}.")
 
+        # Runs every time (not only on first creation) so databases seeded
+        # before the assignment table existed get their assignments too.
+        add_assignments(conn, ids, tables)
+        conn.commit()
+
         warn_if_ids_differ(ids)
     finally:
         conn.close()
@@ -118,6 +123,31 @@ def provider_id(conn, user_id):
     return conn.execute(
         "SELECT id FROM providers WHERE user_id = ?", (user_id,)
     ).fetchone()["id"]
+
+
+def add_assignments(conn, ids, tables):
+    """Link the demo patients to their staff. Safe to re-run."""
+    if "patient_provider_assignments" not in tables:
+        print(
+            "No patient_provider_assignments table. Run  python database/init_db.py  "
+            "and then this script again."
+        )
+        return
+    patient = patient_id(conn, ids["patient@medlink.test"])
+    patient2 = patient_id(conn, ids["patient2@medlink.test"])
+    doctor = provider_id(conn, ids["doctor@medlink.test"])
+    nurse = provider_id(conn, ids["nurse@medlink.test"])
+    added = 0
+    # Patient 1 has the doctor and the nurse; patient 2 only the doctor.
+    for pid, prov in [(patient, doctor), (patient, nurse), (patient2, doctor)]:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO patient_provider_assignments "
+            "(patient_id, provider_id) VALUES (?, ?)",
+            (pid, prov),
+        )
+        added += cur.rowcount
+    if added:
+        print(f"Added {added} patient-provider assignment(s).")
 
 
 def add_sample_data(conn, patient, patient2, doctor, nurse):
