@@ -1,26 +1,26 @@
-# Sprint 5 Final Security and Access Testing Report — Before Patient-Provider Assignment Table Integration
+# Sprint 5 Final Security and Access Testing Report
 
 ## 1. Scope
 
-This review evaluated MedLink’s existing automated security and access tests on the updated Sprint 5 branch. It focused on authentication, JWT configuration, role-based permissions, patient records, appointments, messages, audit logging, and coverage for the doctor/nurse dashboard and reports.
+I completed final automated security and access testing after the patient–provider assignment implementation and appointment updates were integrated into `main`.
 
-No application or test files were changed.
+The review covered authentication, JWT validation, role-based access control, patient and provider data access, active patient–provider assignments, and appointment-related assignment behavior.
 
-## 2. Tests performed
+## 2. Test Command and Result
 
-The full test suite was run from the project root with the virtual environment active:
+From the project root, I ran the full backend test suite:
 
-```bash
-python -m pytest backend/tests -q
+```powershell
+.\.venv\Scripts\python.exe -m pytest backend/tests -q
 ```
 
-**Result: 205 passed in 153.28 seconds.**
+**Result: 278 passed in 155.94 seconds.**
 
-A focused run covered RBAC, authentication, JWT configuration, medical records, appointments, appointment changes, messages, and audit logging.
+No test failures were reported.
 
-**Result: 138 passed in 113.57 seconds.**
+## 3. Test and Implementation Files Reviewed
 
-## 3. Test files reviewed
+### Security and Access Tests
 
 - `backend/tests/test_rbac.py`
 - `backend/tests/test_auth.py`
@@ -28,47 +28,89 @@ A focused run covered RBAC, authentication, JWT configuration, medical records, 
 - `backend/tests/test_medical_records.py`
 - `backend/tests/test_appointments.py`
 - `backend/tests/test_appointment_changes.py`
+- `backend/tests/test_booking_assignment.py`
 - `backend/tests/test_messages.py`
 - `backend/tests/test_audit.py`
 
-Related implementation files reviewed:
+### Related Implementation Files
 
+- `database/init_db.py`
 - `backend/routes/permissions.py`
-- `backend/routes/messages.py`
+- `backend/routes/appointments.py`
 - `backend/routes/dr_nr_dashboard.py`
 - `backend/routes/reports.py`
+- `backend/routes/messages.py`
 - `backend/routes/patients.py`
-- `database/init_db.py`
 
-## 4. Coverage findings
+## 4. Security and Access Coverage
 
-The existing suite covers login and registration behavior, JWT validation, patient ownership, role restrictions, provider assignment checks, medical-record access, appointment actions, and audit logging.
+The backend test suite includes checks for:
 
-`test_rbac.py` uses test-harness routes to exercise the permission decorator. The medical-record and appointment test files exercise their corresponding application routes.
+- Missing, invalid, expired, and tampered authentication tokens
+- Patients accessing their own records and being denied access to another patient's records
+- Providers accessing patients with active assignments
+- Providers being denied access when they are unassigned or their assignment is inactive
+- Role restrictions on protected patient, medical-record, appointment, and audit operations
+- Audit logging of allowed and denied access
+- Assignment behavior during appointment booking and appointment changes
 
-The review identified these potential coverage gaps:
+Some test fixtures create assignment rows directly because they insert appointments after `init_db.py` has run. Those appointments are not included in the initialization backfill.
 
-- `backend/tests/test_messages.py` checks that authentication is required, but does not test whether assigned patients and providers can communicate while unassigned providers are denied.
-- There are no dedicated test files for the doctor/nurse dashboard or reports routes.
+## 5. Patient–Provider Assignment Implementation
 
-These are areas not covered by the tests reviewed; they were not failures in the test run.
+I implemented a separate database table for patient–provider assignments and updated authorization and provider-facing patient and medical-record lists to use active assignments. I also updated the related test fixtures to create assignment data in the new table.
 
-## 5. Provider assignment finding
+### 5.1 Added the assignment table and backfill
 
-The current database schema does not include a separate patient-provider assignment table. The `is_assigned()` function in `backend/routes/permissions.py` determines provider assignment from non-cancelled appointment rows. This can allow a past appointment to continue granting access, and it cannot represent an assignment before an appointment exists.
+**File:** `database/init_db.py`
 
-The doctor/nurse dashboard and reports routes also query appointment assignments directly. If those routes should use the proposed assignment table, their queries may need to be updated as part of that work.
+I added `patient_provider_assignments` to link patients with providers. The table includes patient and provider foreign keys, an active-status field, assignment and end timestamps, a uniqueness constraint for each patient–provider pair, and an index for assignment lookups.
 
-The team will discuss and clarify how assignments will end and how existing appointment relationships should be used to populate the table. After the table is implemented and integrated, the related access tests should be rerun.
+I also added an initialization backfill from existing non-cancelled appointments, including completed appointments. It creates assignments for the appointment’s doctor and, when present, the assisting nurse.
 
-## 6. JWT configuration finding
+### 5.2 Updated the authorization lookup
 
-The current code requires `JWT_SECRET` unless `MEDLINK_DEV=1` is enabled for local development. `backend/tests/test_jwt_secret.py` covers configured-secret behavior and local development mode. The development mode uses a published key and should be limited to local use.
+**File:** `backend/routes/permissions.py`
 
-## 7. Testing limits
+I updated `is_assigned()` to check for a matching active row in `patient_provider_assignments`. A provider is considered assigned when the provider and patient IDs match an active assignment.
 
-All tests in the full suite passed. The run does not establish that every application route has dedicated test coverage. This review did not include manual browser testing against a live deployment.
+### 5.3 Updated provider dashboard and report lists
 
-## 8. Conclusion
+**Files:** `backend/routes/dr_nr_dashboard.py` and `backend/routes/reports.py`
 
-The full automated test suite passed with **205 tests**, and the focused security and access test run passed with **138 tests**. The review found potential coverage gaps in messaging, dashboard, and reports testing, and confirmed that provider assignment remains appointment-based in the current code. The assignment-table proposal is related follow-up work; the team will confirm its scope and access-lifecycle rules before implementation.
+I changed the patient and medical-record lists to use active assignments for the logged-in provider. The appointment lists continue to use appointment data.
+
+### 5.4 Updated test fixtures
+
+I updated fixtures that create appointments after database initialization to insert assignment rows directly, because those appointments are not included in the initial backfill.
+
+**Test files:**
+
+- `backend/tests/test_rbac.py`
+- `backend/tests/test_medical_records.py`
+- `backend/tests/test_audit.py`
+- `backend/tests/test_appointments.py`
+- `backend/tests/test_appointment_changes.py`
+
+## 6. Appointment Booking and Update Changes
+
+Alex implemented the appointment booking and update changes on my patient–provider assignment branch so they would be integrated with the assignment table. The backfill covers existing appointments, so successful bookings made afterward also need to create assignment rows. Without that change, a provider could be booked with a new patient but lack access to the patient’s information. 
+
+When a booking succeeds, the system creates or reactivates assignments for the selected doctor and, if present, the assisting nurse. If an assignment already exists but was ended, the upsert reactivates it and clears `ended_at`. A rejected booking does not leave an assignment behind.
+
+When an appointment is updated to a different doctor, the system creates or reactivates an assignment for the new doctor. The original doctor's assignment is retained; moving one appointment does not automatically end the provider's assignment. The update route does not support changing the assisting nurse.
+
+The `ensure_assignment()` helper is located in `backend/routes/permissions.py` beside `is_assigned()`. The appointment and assignment changes are made in the same database transaction.
+Cancelling an appointment does not automatically end its patient–provider assignment. Ending an assignment remains a separate, deliberate action.
+
+Alex added 11 tests in `backend/tests/test_booking_assignment.py`. They cover new doctor and nurse assignments, reactivation and clearing `ended_at`, repeated bookings without duplicate rows, doctor reassignment, and rejected bookings that must not create assignments. Alex also reported deliberately breaking the implementation in five ways to confirm that the tests detected those failures.
+
+## 7. JWT Configuration
+
+The application requires `JWT_SECRET` unless `MEDLINK_DEV=1` is enabled for local development. The development setting is intended for local use. The JWT configuration tests cover configured-secret behavior and local development mode.
+
+## 8. Outcome
+
+I implemented the patient–provider assignment table, the assignment-based authorization lookup, and the dashboard and report query updates. Alex's merged appointment changes ensure that successful bookings and doctor changes create or reactivate the appropriate assignments, while rejected bookings do not leave assignments behind.
+
+After these changes were integrated, I ran the full backend test suite. **All 278 tests passed in 155.94 seconds.**
