@@ -93,6 +93,14 @@ def build_database(tmpdir):
         VALUES (1, 1, 2, '2026-09-23T10:00', '2026-09-23T10:30',
                 'Blood pressure review', 'scheduled', 1);
 
+        -- Assignment used to be derived from the appointment above. Sprint 5
+        -- replaced that with a real table, so the rows have to be created
+        -- here too: seeding only the appointment leaves Sarah and Mike
+        -- unassigned, and the demo reports its own setup as a failure.
+        INSERT INTO patient_provider_assignments (patient_id, provider_id)
+        VALUES (1, 1),   -- Dr. Sarah Johnson is assigned to John
+               (1, 2);   -- Nurse Mike assists on the same appointment
+
         INSERT INTO medical_records
             (patient_id, provider_id, diagnosis, prescription, record_date)
         VALUES (1, 1, 'Hypertension, stable', 'Lisinopril 10mg', '2026-09-20'),
